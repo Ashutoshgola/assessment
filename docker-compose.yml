@@ -1,0 +1,57 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: webhooks
+    ports:
+      - "5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d webhooks"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: ./backend
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/webhooks
+      PORT: 3001
+    ports:
+      - "3001:3001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  worker-1:
+    build: ./backend
+    command: ["node", "dist/worker.js"]
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/webhooks
+      WORKER_ID: worker-1
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  worker-2:
+    build: ./backend
+    command: ["node", "dist/worker.js"]
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/webhooks
+      WORKER_ID: worker-2
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  web:
+    build: ./frontend
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api
+
+volumes:
+  pgdata:
