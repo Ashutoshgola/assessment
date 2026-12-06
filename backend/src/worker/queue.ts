@@ -115,3 +115,120 @@ export async function completeSuccess(
     client.release();
   }
 }
+
+const BACKOFF_BASE_SECONDS = Number(process.env.BACKOFF_BASE_SECONDS ?? 2);
+const BACKOFF_MAX_SECONDS = Number(process.env.BACKOFF_MAX_SECONDS ?? 60);
+
+export function backoffSeconds(attemptNumber: number): number {
+  const exp = Math.min(
+    BACKOFF_BASE_SECONDS * 2 ** (attemptNumber - 1),
+    BACKOFF_MAX_SECONDS,
+  );
+  return exp * (0.5 + Math.random() * 0.5); // jitter: 50%-100% of the delay
+}
+
+// Records a failed attempt. Retry later, or mark permanently failed.
+// Fenced like completeSuccess: does nothing if this worker lost its claim.
+export async function completeFailure(
+  ev: ClaimedEvent,
+  workerId: string,
+  errorMessage: string,
+): Promise<'retry' | 'failed' | 'lost'> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const res = await client.query(
+      `UPDATE events
+          SET status = CASE WHEN attempt_count >= attempt_limit
+                            THEN 'failed' ELSE 'pending' END,
+              next_run_at = now() + make_interval(secs => $4::double precision),
+              locked_by = NULL,
+              lease_expires_at = NULL,
+              last_error = $5,
+              updated_at = now()
+        WHERE id = $1 AND status = 'processing'
+          AND locked_by = $2 AND attempt_count = $3
+        RETURNING status`,
+      [ev.id, workerId, ev.attemptNumber, backoffSeconds(ev.attemptNumber), errorMessage],
+    );
+
+    if (res.rowCount === 0) {
+      await client.query('ROLLBACK');
+      return 'lost';
+    }
+
+    await client.query(
+      `UPDATE event_attempts
+          SET finished_at = now(), result = 'failed', error = $2
+        WHERE id = $1`,
+      [ev.attemptId, errorMessage],
+    );
+
+    await client.query('COMMIT');
+    return res.rows[0].status === 'failed' ? 'failed' : 'retry';
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+// Pushes the lease forward while the worker is still busy.
+// Returns false if we no longer own the event.
+export async function extendLease(
+  ev: ClaimedEvent,
+  workerId: string,
+): Promise<boolean> {
+  const res = await pool.query(
+    `UPDATE events
+        SET lease_expires_at = now() + make_interval(secs => $4::double precision)
+      WHERE id = $1 AND status = 'processing'
+        AND locked_by = $2 AND attempt_count = $3`,
+    [ev.id, workerId, ev.attemptNumber, LEASE_SECONDS],
+  );
+  return res.rowCount === 1;
+}
+
+// Cleans up after workers that died. Safe to run from every worker.
+export async function recoverExpired(): Promise<void> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    // the attempt the dead worker was on never got a finish time
+    await client.query(
+      `UPDATE event_attempts a
+          SET finished_at = now(),
+              result = 'abandoned',
+              error = 'worker stopped responding (lease expired)'
+         FROM events e
+        WHERE a.event_id = e.event_id
+          AND a.attempt_number = e.attempt_count
+          AND a.finished_at IS NULL
+          AND e.status = 'processing'
+          AND e.lease_expires_at < now()`,
+    );
+
+    // if that was the last allowed attempt, don't hand it out again
+    await client.query(
+      `UPDATE events
+          SET status = 'failed',
+              locked_by = NULL,
+              lease_expires_at = NULL,
+              last_error = 'worker died on the last attempt',
+              updated_at = now()
+        WHERE status = 'processing'
+          AND lease_expires_at < now()
+          AND attempt_count >= attempt_limit`,
+    );
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}

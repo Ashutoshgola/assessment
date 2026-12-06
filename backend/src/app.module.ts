@@ -3,6 +3,7 @@ import { createObserveModule } from '@nestjs/observe';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { WebhooksController } from './webhooks/webhooks.controller';
+import { EventsController } from './events/events.controller';
 
 export const { ObserveModule, ObserveInstrument } = createObserveModule();
 
@@ -17,7 +18,7 @@ export const { ObserveModule, ObserveInstrument } = createObserveModule();
       serviceId: 'backend',
     }),
   ],
-  controllers: [AppController, WebhooksController],
+  controllers: [AppController, WebhooksController, EventsController],
   providers: [AppService],
 })
 export class AppModule {}
